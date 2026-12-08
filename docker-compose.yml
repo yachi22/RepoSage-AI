@@ -1,0 +1,121 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-reposage}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-reposage}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - reposage_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-reposage} -d ${POSTGRES_DB:-reposage}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes:
+      - redis_data:/data
+    networks:
+      - reposage_internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-reposage}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-reposage}}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CHROMA_PERSIST_DIRECTORY: /app/data/chroma_db
+      INGESTION_TEMP_DIR: /app/data/tmp
+      JOB_EXECUTION_MODE: worker
+    volumes:
+      - chroma_data:/app/data/chroma_db
+      - reposage_tmp:/app/data/tmp
+    ports:
+      - "127.0.0.1:8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - reposage_internal
+      - reposage_edge
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/v1/health/ready"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  worker:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    restart: unless-stopped
+    command: ["python", "-m", "app.worker"]
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: ${DATABASE_URL:-postgresql+psycopg://${POSTGRES_USER:-reposage}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-reposage}}
+      REDIS_URL: ${REDIS_URL:-redis://redis:6379/0}
+      CHROMA_PERSIST_DIRECTORY: /app/data/chroma_db
+      INGESTION_TEMP_DIR: /app/data/tmp
+      JOB_EXECUTION_MODE: worker
+    volumes:
+      - chroma_data:/app/data/chroma_db
+      - reposage_tmp:/app/data/tmp
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend:
+        condition: service_healthy
+    networks:
+      - reposage_internal
+    stop_grace_period: 30s
+
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+      args:
+        VITE_API_BASE_URL: ""
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    depends_on:
+      backend:
+        condition: service_healthy
+    networks:
+      - reposage_internal
+      - reposage_edge
+
+volumes:
+  postgres_data:
+  redis_data:
+  chroma_data:
+  reposage_tmp:
+
+networks:
+  reposage_internal:
+    internal: true
+  reposage_edge:
+    driver: bridge
